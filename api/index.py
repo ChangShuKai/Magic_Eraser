@@ -9,9 +9,15 @@ import io
 import sys
 import os
 
-# 將父目錄加入 sys.path 以便匯入 image_processor
+# 將父目錄加入 sys.path 以便匯入 image_processor 與 doc_preprocessor
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from image_processor import process_image, enhance_text, whiten_background, perspective_correction
+from doc_preprocessor import (
+    decode_image_bytes_exif,
+    preprocess_for_inference,
+    polish_white_background,
+)
+from train_pipeline.infer_python import run_tiled_rgb_inference
 
 import glob
 
@@ -23,7 +29,6 @@ if not SUPABASE_URL or not SUPABASE_ANON_KEY:
     warnings.warn("SUPABASE_URL 或 SUPABASE_ANON_KEY 環境變數未設定！認證功能可能無法使用。")
 
 # --- 效能加速: 記憶體快取 (Token 與 VIP 狀態，TTL 600 秒) ---
-# 消除每張圖片皆發送 3~4 次同步 HTTP 請求至 Supabase 造成的 1.2~1.8 秒網路延遲
 AUTH_CACHE = {}  # token -> (user_id, is_vip, expire_time)
 
 # --- ONNX 模型全域變數與高效能 Session ---
@@ -31,61 +36,73 @@ ORT_SESSIONS = {}
 
 def load_onnx_session(model_name='klareo-1-flash'):
     global ORT_SESSIONS
-    # 支援 klareo-1 pro 與 klareo-1-pro 命名相容
     norm_name = str(model_name).strip().lower().replace('_', '-').replace(' ', '-')
     lookup_key = 'klareo-1-pro' if norm_name == 'klareo-1-pro' else 'klareo-1-flash'
-    
+
     if lookup_key in ORT_SESSIONS:
         return ORT_SESSIONS[lookup_key]
     try:
         import onnxruntime as ort
-        
-        # 決定載入的模型檔名 (pro 對應 epoch 126 量化模型)
-        filename = "model_quantized_pro.onnx" if lookup_key == "klareo-1-pro" else "model_quantized.onnx"
-        
-        possible_paths = [
-            os.path.join(os.path.dirname(os.path.dirname(__file__)), "web_app", filename),
-            os.path.join(os.path.dirname(os.path.dirname(__file__)), "train_pipeline", "checkpoints", filename),
-            os.path.join(os.path.dirname(os.path.dirname(__file__)), filename)
-        ]
-        
+
         if lookup_key == "klareo-1-pro":
-            possible_paths += [
-                os.path.join(os.path.dirname(os.path.dirname(__file__)), "web_app", "model_quantized.onnx"),
-                os.path.join(os.path.dirname(os.path.dirname(__file__)), "model_quantized.onnx")
+            candidate_names = [
+                "model_fp32_pro.onnx",
+                "model_quantized_pro.onnx",
+                "model_fp32_flash.onnx",
+                "model_quantized_flash.onnx",
+                "model_quantized.onnx",
             ]
-        
+        else:
+            candidate_names = [
+                "model_fp32_flash.onnx",
+                "model_quantized_flash.onnx",
+                "model_quantized.onnx",
+                "model_fp32_pro.onnx",
+                "model_quantized_pro.onnx",
+            ]
+
+        repo_root = os.path.dirname(os.path.dirname(__file__))
+        search_dirs = [
+            os.path.join(repo_root, "web_app"),
+            os.path.join(repo_root, "train_pipeline", "checkpoints"),
+            repo_root,
+        ]
+
         model_path = None
-        for p in possible_paths:
-            if os.path.exists(p):
-                model_path = p
+        for fname in candidate_names:
+            for d in search_dirs:
+                p = os.path.join(d, fname)
+                if os.path.exists(p):
+                    model_path = p
+                    break
+            if model_path:
                 break
-                
+
         if model_path:
-            # 建立針對 CPU 極限優化的 SessionOptions
             so = ort.SessionOptions()
             so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
             cpu_count = os.cpu_count() or 2
             so.intra_op_num_threads = min(4, cpu_count)
             so.inter_op_num_threads = 1
-            
+
             session = ort.InferenceSession(model_path, so, providers=['CPUExecutionProvider'])
-            
-            # 啟動時預熱 (Pre-warm)，完全消除首次請求的 Cold-start 延遲
+            inp_shape = session.get_inputs()[0].shape
+            in_channels = inp_shape[1] if len(inp_shape) >= 2 and isinstance(inp_shape[1], int) else 3
+
             try:
-                dummy_input = np.zeros((1, 1, 512, 512), dtype=np.float32)
+                dummy_input = np.zeros((1, in_channels, 512, 512), dtype=np.float32)
                 input_name = session.get_inputs()[0].name
                 session.run(None, {input_name: dummy_input})
-                print(f"[ONNX Pre-warmed] {lookup_key} ({model_path})")
+                print(f"[ONNX Pre-warmed] {lookup_key} ({model_path}, ch={in_channels})")
             except Exception as pe:
                 print(f"[ONNX Pre-warm Warning]: {pe}")
-                
-            ORT_SESSIONS[lookup_key] = (session, model_path)
-            print(f"Loaded ONNX Model for {lookup_key}: {model_path}")
-            return session, model_path
+
+            ORT_SESSIONS[lookup_key] = (session, model_path, in_channels)
+            print(f"Loaded ONNX Model for {lookup_key}: {model_path} (ch={in_channels})")
+            return session, model_path, in_channels
         else:
-            print(f"No {filename} found in possible paths.")
+            print(f"No ONNX model found for {lookup_key}.")
     except Exception as e:
         print(f"Failed to load ONNX model: {e}")
     return None
@@ -276,16 +293,14 @@ def process():
         if enhance:
             return jsonify({'error': '增強黑白對比是 SVIP 專屬功能，請升級後再使用。'}), 403
 
-    # 讀取圖片到記憶體並轉為 numpy array 給 cv2 使用
-    nparr = np.frombuffer(in_memory_file, np.uint8)
-    img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-    
+    # 讀取圖片到記憶體並自動校正手機拍照 EXIF 旋轉方向
+    img = decode_image_bytes_exif(in_memory_file)
+
     if img is None:
         return jsonify({'error': 'Invalid image file'}), 400
-        
-    # 防禦解壓縮炸彈 / OOM 攻擊 (Cloud Run CPU 環境下限制最適解析度以極限加速)
-    # CPU 推論下 1536 邊長計算量僅為 2048 的 50%，推論時間縮短 2~3 倍，筆跡消除品質完全一致
-    max_dim = 1536 if fill_method == 'inpaint' else 2048
+
+    # 防禦解壓縮炸彈 / OOM 攻擊 (先安全限制極端大圖上限，再由內容感知自動縮放決定最適尺寸)
+    max_dim = 2240 if fill_method == 'inpaint' else 2048
     h, w = img.shape[:2]
     if h > max_dim or w > max_dim:
         scale = max_dim / max(h, w)
@@ -293,26 +308,26 @@ def process():
 
     try:
         if fill_method == 'white':
-            # 1. 自動歪斜修正
+            # 1. 安全歪斜／透視修正
             if deskew:
                 img = perspective_correction(img)
-                
-            # 2. 套用背景白化
+
+            # 2. 多尺度背景白化 (支援灰底與陰影)
             if whiten:
                 img = whiten_background(img)
-            
+
             # 3. 執行影像處理去除筆跡 (傳統 OpenCV 演算法)
             img = process_image(img, color_type=color_type, tolerance=50, fill_method='white')
-                
+
             # 4. 根據選項決定是否增強對比
             if enhance:
                 img = enhance_text(img)
-                
+
             # 5. 編碼回 JPEG 格式
             is_success, im_buf_arr = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
             if not is_success:
                 return jsonify({'error': 'Failed to encode processed image'}), 500
-                
+
             # 6. 回傳圖片
             if is_protobuf:
                 import magic_eraser_pb2
@@ -322,58 +337,65 @@ def process():
                 byte_io = io.BytesIO(im_buf_arr.tobytes())
                 byte_io.seek(0)
                 return send_file(byte_io, mimetype='image/jpeg')
-            
+
         else:
-            # fill_method == 'inpaint' -> 使用 ONNX 模型推論 (支援 GCP Cloud Run CPU，極速版)
+            # fill_method == 'inpaint' -> Magic Eraser 2.0 (自動轉正 + 去灰陰影 + 自動縮放 + 切片 RGB 修復)
             model_info = load_onnx_session(model_name)
             if model_info is None:
                 return jsonify({'error': 'ONNX model is not available. Please check server logs.'}), 500
-            
-            session, used_model_path = model_info
+
+            session, used_model_path, in_channels = model_info
             used_model_name = os.path.basename(used_model_path)
-            
-            # 轉換顯示名稱為對應的 .pth (為了符合前端與開發者的理解)
-            if 'pro' in used_model_name or is_pro:
-                used_model_name = 'model_epoch_126.pth'
-            else:
-                used_model_name = 'model_epoch_1.pth'
-                
-            # 影像前處理 (使用 C++ 底層 cv2 運算全面提速)
-            # 1. 轉灰階
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            
-            # 2. 轉型態並正規化到 [0, 1]
-            input_np = gray.astype(np.float32) / 255.0
-            
-            # 3. 動態補邊 (Padding) 讓長寬都是 32 的倍數，使用 cv2.copyMakeBorder 提速 5 倍
-            h_t, w_t = input_np.shape
-            pad_h = (32 - (h_t % 32)) % 32
-            pad_w = (32 - (w_t % 32)) % 32
-            
-            if pad_h > 0 or pad_w > 0:
-                input_np = cv2.copyMakeBorder(input_np, 0, pad_h, 0, pad_w, cv2.BORDER_REFLECT)
-                
-            # 4. 增加 Batch (1) 和 Channel (1) 維度: [1, 1, H, W]
-            input_np = np.expand_dims(input_np, axis=(0, 1))
-            
-            # 推論 (高速 ONNX 引擎)
             input_name = session.get_inputs()[0].name
-            ort_outs = session.run(None, {input_name: input_np})
-            output_np = ort_outs[0]
-            
-            # 後處理
-            # 1. 切割回原始大小並移除多餘維度
-            if pad_h > 0 or pad_w > 0:
-                output_np = output_np[:, :, :h_t, :w_t]
-            output_np = np.squeeze(output_np)
-            
-            # 2. 限制在 [0, 1] 範圍，並轉回 uint8 [0, 255]
-            output_np = np.clip(output_np, 0, 1)
-            output_img = (output_np * 255.0).astype(np.uint8)
-            
-            # 3. 轉回 BGR 以符合輸出格式要求
-            output_bgr = cv2.cvtColor(output_img, cv2.COLOR_GRAY2BGR)
-            
+
+            if in_channels == 3:
+                pre_img, _ = preprocess_for_inference(
+                    img,
+                    deskew=deskew,
+                    perspective=deskew,
+                    whiten=whiten,
+                    autoscale=True,
+                    target_char_px=30.0,
+                    min_long_side=1024,
+                    max_long_side=1792,
+                    whiten_strength=0.88,
+                )
+                output_bgr = run_tiled_rgb_inference(
+                    pre_img,
+                    lambda b: session.run(None, {input_name: b})[0],
+                    patch_size=512,
+                    overlap=64,
+                    batch_size=4,
+                )
+                output_bgr = polish_white_background(output_bgr, white_floor=226.0, sat_thresh=26.0)
+                if enhance:
+                    output_bgr = enhance_text(output_bgr)
+            else:
+                # Legacy 1-channel ONNX compatibility path
+                work = img
+                if deskew:
+                    work = perspective_correction(work)
+                if whiten:
+                    work = whiten_background(work)
+                if max(work.shape[:2]) > 1536:
+                    s_leg = 1536.0 / max(work.shape[:2])
+                    work = cv2.resize(work, (int(work.shape[1] * s_leg), int(work.shape[0] * s_leg)), interpolation=cv2.INTER_AREA)
+
+                gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
+                input_np = gray.astype(np.float32) / 255.0
+                h_t, w_t = input_np.shape
+                pad_h = (32 - (h_t % 32)) % 32
+                pad_w = (32 - (w_t % 32)) % 32
+                if pad_h > 0 or pad_w > 0:
+                    input_np = cv2.copyMakeBorder(input_np, 0, pad_h, 0, pad_w, cv2.BORDER_REFLECT)
+                input_np = np.expand_dims(input_np, axis=(0, 1))
+                ort_outs = session.run(None, {input_name: input_np})
+                output_np = ort_outs[0]
+                if pad_h > 0 or pad_w > 0:
+                    output_np = output_np[:, :, :h_t, :w_t]
+                output_img = (np.clip(np.squeeze(output_np), 0, 1) * 255.0).astype(np.uint8)
+                output_bgr = cv2.cvtColor(output_img, cv2.COLOR_GRAY2BGR)
+
             # 若 train_pipeline 目錄存在，同步儲存推論輸出檔案
             if os.path.exists(train_pipeline_dir):
                 try:
@@ -384,12 +406,12 @@ def process():
                         enc_buf.tofile(cleaned_out)
                 except Exception:
                     pass
-            
+
             # 編碼回 JPEG 格式
-            is_success, im_buf_arr = cv2.imencode(".jpg", output_bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            is_success, im_buf_arr = cv2.imencode(".jpg", output_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
             if not is_success:
                 return jsonify({'error': 'Failed to encode processed image'}), 500
-                
+
             if is_protobuf:
                 import magic_eraser_pb2
                 res_msg = magic_eraser_pb2.ProcessResponse(success=True, image_data=im_buf_arr.tobytes(), used_model_name=used_model_name)

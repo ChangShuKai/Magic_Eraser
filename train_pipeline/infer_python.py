@@ -1,131 +1,240 @@
-import torch
+import argparse
+import glob
+import os
+import sys
+from typing import Optional, Tuple
+
 import cv2
 import numpy as np
-from PIL import Image
-import torchvision.transforms as transforms
-import os
-from model import MobileNetV3UNet
 
-def blend_patches(output_buffer, weight_buffer, patch, x, y, patch_size, overlap):
-    """
-    使用 Hann Window 進行平滑融合 (Blending) 避免邊界縫隙
-    """
-    # 建立簡單的線性淡出權重
-    for dy in range(patch_size):
-        for dx in range(patch_size):
-            # 計算距離邊界的權重 (0 到 1)
-            wx = min(dx, patch_size - 1 - dx) / (overlap / 2.0)
-            wy = min(dy, patch_size - 1 - dy) / (overlap / 2.0)
-            weight = min(1.0, min(wx, wy))
-            
-            idx_y = y + dy
-            idx_x = x + dx
-            if idx_y < output_buffer.shape[0] and idx_x < output_buffer.shape[1]:
-                output_buffer[idx_y, idx_x] += patch[dy, dx] * weight
-                weight_buffer[idx_y, idx_x] += weight
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(BASE_DIR)
+for p in (REPO_ROOT, BASE_DIR):
+    if p not in sys.path:
+        sys.path.insert(0, p)
 
-def infer_image(image_path, model_path, patch_size=512, overlap=32):
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f"Using device: {device}")
-    
-    # 載入模型
-    model = MobileNetV3UNet().to(device)
-    if os.path.exists(model_path):
-        model.load_state_dict(torch.load(model_path, map_location=device, weights_only=False))
-        print(f"Loaded weights from {model_path}")
-    else:
-        print(f"Warning: {model_path} not found. Using random weights!")
-    
-    model.eval()
-    
-    # 讀取圖片
-    img_bgr = cv2.imread(image_path)
-    if img_bgr is None:
-        try:
-            img_bgr = cv2.imdecode(np.fromfile(image_path, dtype=np.uint8), cv2.IMREAD_COLOR)
-        except Exception:
-            pass
-    if img_bgr is None:
-        raise ValueError(f"Could not read image: {image_path}")
-        
-    img_gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    orig_h, orig_w = img_gray.shape
-    
-    # 若圖片小於 patch_size 則補白邊避免維度錯誤
+from doc_preprocessor import (
+    load_image_exif,
+    polish_white_background,
+    preprocess_for_inference,
+)
+
+
+def make_blend_window(patch_size: int, overlap: int) -> np.ndarray:
+    """Create a vectorized 2D tent/Hanning-style blending weight window in (patch_size, patch_size, 1)."""
+    if overlap <= 0:
+        return np.ones((patch_size, patch_size, 1), dtype=np.float32)
+    ramp = max(1, overlap // 2)
+    idx = np.arange(patch_size, dtype=np.float32)
+    w1d = np.minimum(idx + 1.0, patch_size - idx) / float(ramp)
+    w1d = np.clip(w1d, 0.05, 1.0)
+    w2d = np.minimum(w1d[:, None], w1d[None, :])
+    return w2d[:, :, None].astype(np.float32)
+
+
+def _compute_tile_coords(h: int, w: int, patch_size: int, overlap: int):
+    stride = max(64, patch_size - overlap)
+    ys = list(range(0, max(1, h - patch_size + 1), stride))
+    if not ys or ys[-1] + patch_size < h:
+        ys.append(max(0, h - patch_size))
+    xs = list(range(0, max(1, w - patch_size + 1), stride))
+    if not xs or xs[-1] + patch_size < w:
+        xs.append(max(0, w - patch_size))
+    return [(y, x) for y in ys for x in xs]
+
+
+def run_tiled_rgb_inference(
+    img_bgr: np.ndarray,
+    predict_batch_fn,
+    patch_size: int = 512,
+    overlap: int = 64,
+    batch_size: int = 4,
+) -> np.ndarray:
+    """
+    Run vectorized overlapping-tile RGB inference on arbitrary image sizes.
+    predict_batch_fn takes float32 NCHW RGB [0, 1] array -> returns float32 NCHW RGB [0, 1].
+    """
+    orig_h, orig_w = img_bgr.shape[:2]
     pad_h = max(0, patch_size - orig_h)
     pad_w = max(0, patch_size - orig_w)
     if pad_h > 0 or pad_w > 0:
-        img_gray = cv2.copyMakeBorder(img_gray, 0, pad_h, 0, pad_w, cv2.BORDER_CONSTANT, value=255)
-        
-    h, w = img_gray.shape
-    
-    print(f"Processing image {image_path} ({orig_w}x{orig_h})...")
-    
-    stride = patch_size - overlap
-    
-    # 建立輸出與權重緩衝區
-    output_buffer = np.zeros((h, w), dtype=np.float32)
-    weight_buffer = np.zeros((h, w), dtype=np.float32)
-    
-    transform = transforms.Compose([
-        transforms.ToTensor()
-    ])
-    
-    # Sliding Window
-    with torch.no_grad():
-        for y in range(0, h, stride):
-            for x in range(0, w, stride):
-                # 處理右下角邊界
-                start_y = y
-                start_x = x
-                if start_y + patch_size > h:
-                    start_y = h - patch_size
-                if start_x + patch_size > w:
-                    start_x = w - patch_size
-                    
-                # 切割 patch
-                patch = img_gray[start_y:start_y+patch_size, start_x:start_x+patch_size]
-                
-                # 轉換為 tensor
-                patch_tensor = transform(patch).unsqueeze(0).to(device) # (1, 1, 512, 512)
-                
-                # 推論
-                out_tensor = model(patch_tensor)
-                
-                # 轉回 numpy
-                out_patch = out_tensor.squeeze().cpu().numpy()
-                
-                # 融合
-                blend_patches(output_buffer, weight_buffer, out_patch, start_x, start_y, patch_size, overlap)
-                
-    # 處理邊緣權重為 0 的情況
-    weight_buffer[weight_buffer == 0] = 1.0
-    final_img_float = (output_buffer / weight_buffer) * 255.0
-    final_img = np.clip(final_img_float, 0, 255).astype(np.uint8)
+        work_bgr = cv2.copyMakeBorder(img_bgr, 0, pad_h, 0, pad_w, cv2.BORDER_REFLECT_101)
+    else:
+        work_bgr = img_bgr
+
+    img_rgb = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    h, w = img_rgb.shape[:2]
+    coords = _compute_tile_coords(h, w, patch_size, overlap)
+    win = make_blend_window(patch_size, overlap)
+
+    out_acc = np.zeros((h, w, 3), dtype=np.float32)
+    w_acc = np.zeros((h, w, 1), dtype=np.float32)
+
+    for i in range(0, len(coords), batch_size):
+        chunk = coords[i : i + batch_size]
+        batch_np = np.stack(
+            [img_rgb[y : y + patch_size, x : x + patch_size].transpose(2, 0, 1) for (y, x) in chunk],
+            axis=0,
+        ).astype(np.float32)
+        pred_batch = predict_batch_fn(batch_np)
+        for b_idx, (y, x) in enumerate(chunk):
+            pred_hwc = np.clip(pred_batch[b_idx].transpose(1, 2, 0), 0.0, 1.0)
+            out_acc[y : y + patch_size, x : x + patch_size] += pred_hwc * win
+            w_acc[y : y + patch_size, x : x + patch_size] += win
+
+    merged = out_acc / np.maximum(w_acc, 1e-6)
     if pad_h > 0 or pad_w > 0:
-        final_img = final_img[:orig_h, :orig_w]
-    
-    # 儲存結果
-    name, ext = os.path.splitext(image_path)
-    out_path = f"{name}_ai_cleaned{ext}"
-    success = cv2.imwrite(out_path, final_img)
-    if not success:
-        try:
-            is_enc, enc_img = cv2.imencode(ext if ext else ".png", final_img)
-            if is_enc:
-                enc_img.tofile(out_path)
-        except Exception:
-            pass
-    print(f"Output saved to {out_path}")
+        merged = merged[:orig_h, :orig_w]
+    out_u8_rgb = np.clip(merged * 255.0, 0, 255).astype(np.uint8)
+    return cv2.cvtColor(out_u8_rgb, cv2.COLOR_RGB2BGR)
+
+
+def load_pytorch_predictor(model_path: str, variant: str = "flash"):
+    import torch
+    from model import MagicEraserNet
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    ckpt = torch.load(model_path, map_location=device, weights_only=False) if os.path.exists(model_path) else None
+    if isinstance(ckpt, dict) and "variant" in ckpt:
+        variant = ckpt["variant"]
+    model = MagicEraserNet(variant=variant).to(device)
+    if ckpt is not None:
+        state = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
+        model.load_state_dict(state)
+        print(f"[PyTorch] Loaded {model_path} (variant={variant}, device={device})")
+    else:
+        print(f"[WARN] Checkpoint not found at {model_path}; using untrained weights.")
+    model.eval()
+
+    def predict_batch(batch_np: np.ndarray) -> np.ndarray:
+        with torch.inference_mode():
+            t = torch.from_numpy(batch_np).to(device)
+            if device.type == "cuda":
+                with torch.autocast(device_type="cuda", dtype=torch.float16):
+                    out = model(t)
+            else:
+                out = model(t)
+            return out.float().cpu().numpy()
+
+    return predict_batch
+
+
+def load_onnx_predictor(onnx_path: str):
+    import onnxruntime as ort
+
+    so = ort.SessionOptions()
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    cpu_count = os.cpu_count() or 2
+    so.intra_op_num_threads = min(4, cpu_count)
+    so.inter_op_num_threads = 1
+    session = ort.InferenceSession(onnx_path, so, providers=["CPUExecutionProvider"])
+    input_name = session.get_inputs()[0].name
+    print(f"[ONNX] Loaded {onnx_path}")
+
+    def predict_batch(batch_np: np.ndarray) -> np.ndarray:
+        return session.run(None, {input_name: batch_np})[0]
+
+    return predict_batch
+
+
+def infer_image(
+    image_path: str,
+    model_path: str,
+    output_path: Optional[str] = None,
+    variant: str = "flash",
+    patch_size: int = 512,
+    overlap: int = 64,
+    batch_size: int = 4,
+    deskew: bool = True,
+    perspective: bool = True,
+    whiten: bool = True,
+    autoscale: bool = True,
+    polish_white: bool = True,
+    restore_size: bool = False,
+) -> str:
+    img_bgr = load_image_exif(image_path)
+    if img_bgr is None:
+        raise ValueError(f"Could not read image: {image_path}")
+
+    orig_h, orig_w = img_bgr.shape[:2]
+    pre_bgr, meta = preprocess_for_inference(
+        img_bgr,
+        deskew=deskew,
+        perspective=perspective,
+        whiten=whiten,
+        autoscale=autoscale,
+        target_char_px=30.0,
+        min_long_side=1024,
+        max_long_side=2048,
+        whiten_strength=0.88,
+    )
+    print(f"[Preprocess] {orig_w}x{orig_h} -> {pre_bgr.shape[1]}x{pre_bgr.shape[0]} (meta={meta})")
+
+    if model_path.lower().endswith(".onnx"):
+        predictor = load_onnx_predictor(model_path)
+    else:
+        predictor = load_pytorch_predictor(model_path, variant=variant)
+
+    cleaned_bgr = run_tiled_rgb_inference(
+        pre_bgr, predictor, patch_size=patch_size, overlap=overlap, batch_size=batch_size
+    )
+
+    if polish_white:
+        cleaned_bgr = polish_white_background(cleaned_bgr, white_floor=226.0, sat_thresh=26.0)
+
+    if restore_size and (cleaned_bgr.shape[1] != orig_w or cleaned_bgr.shape[0] != orig_h):
+        interp = cv2.INTER_AREA if cleaned_bgr.shape[1] > orig_w else cv2.INTER_CUBIC
+        cleaned_bgr = cv2.resize(cleaned_bgr, (orig_w, orig_h), interpolation=interp)
+
+    if output_path is None:
+        name, ext = os.path.splitext(image_path)
+        output_path = f"{name}_ai_cleaned{ext or '.png'}"
+
+    ext = os.path.splitext(output_path)[1] or ".png"
+    ok, buf = cv2.imencode(ext, cleaned_bgr)
+    if not ok:
+        raise RuntimeError(f"Failed to encode output image for {output_path}")
+    buf.tofile(output_path)
+    print(f"[Done] Saved cleaned output to {output_path}")
+    return output_path
+
+
+def find_default_model() -> str:
+    ckpt_dir = os.path.join(BASE_DIR, "checkpoints")
+    for candidate in ("best_pro.pth", "best_flash.pth", "latest_pro.pth", "latest_flash.pth"):
+        p = os.path.join(ckpt_dir, candidate)
+        if os.path.exists(p):
+            return p
+    onnx_dir = os.path.join(REPO_ROOT, "web_app")
+    for candidate in ("model_fp32_pro.onnx", "model_fp32_flash.onnx"):
+        p = os.path.join(onnx_dir, candidate)
+        if os.path.exists(p):
+            return p
+    return os.path.join(ckpt_dir, "best_flash.pth")
+
 
 if __name__ == "__main__":
-    import argparse
-    import glob
-    ckpts = glob.glob("checkpoints/model_epoch_*.pth")
-    default_model = max(ckpts, key=lambda x: int(x.split('_')[-1].split('.')[0])) if ckpts else "checkpoints/model_epoch_126.pth"
-    parser = argparse.ArgumentParser(description="AI 去手寫推論腳本")
-    parser.add_argument("-i", "--image", type=str, required=True, help="要處理的圖片路徑 (例如: test.jpg)")
-    parser.add_argument("-m", "--model", type=str, default=default_model, help="模型權重路徑")
+    parser = argparse.ArgumentParser(description="Magic Eraser 2.0 推論腳本 (支援拍照/灰底/自動縮放/RGB 雙頭修復)")
+    parser.add_argument("-i", "--image", type=str, required=True, help="輸入圖片路徑")
+    parser.add_argument("-m", "--model", type=str, default=find_default_model(), help=".pth 或 .onnx 模型路徑")
+    parser.add_argument("-o", "--output", type=str, default=None, help="輸出圖片路徑")
+    parser.add_argument("--variant", type=str, default="flash", choices=["flash", "pro"])
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--no-deskew", action="store_true")
+    parser.add_argument("--no-whiten", action="store_true")
+    parser.add_argument("--no-autoscale", action="store_true")
+    parser.add_argument("--restore-size", action="store_true")
     args = parser.parse_args()
-    
-    infer_image(args.image, args.model)
+
+    infer_image(
+        image_path=args.image,
+        model_path=args.model,
+        output_path=args.output,
+        variant=args.variant,
+        batch_size=args.batch_size,
+        deskew=not args.no_deskew,
+        perspective=not args.no_deskew,
+        whiten=not args.no_whiten,
+        autoscale=not args.no_autoscale,
+        restore_size=args.restore_size,
+    )

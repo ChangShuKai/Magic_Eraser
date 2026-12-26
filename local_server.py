@@ -20,7 +20,13 @@ import io
 import subprocess
 import urllib.parse
 import uuid
-from image_processor import process_image, enhance_text, whiten_background
+from image_processor import process_image, enhance_text, whiten_background, perspective_correction
+from doc_preprocessor import (
+    decode_image_bytes_exif,
+    preprocess_for_inference,
+    polish_white_background,
+)
+from infer_python import run_tiled_rgb_inference
 
 import torch
 import torchvision.transforms as T
@@ -31,11 +37,15 @@ import glob
 
 AI_MODELS = {}
 
-def get_latest_checkpoint_path():
+def get_latest_checkpoint_path(variant='pro'):
     checkpoint_dir = os.path.join(TRAIN_PIPELINE_DIR, "checkpoints")
+    for candidate in (f"best_{variant}.pth", f"latest_{variant}.pth", "best_pro.pth", "best_flash.pth", "latest_pro.pth", "latest_flash.pth"):
+        p = os.path.join(checkpoint_dir, candidate)
+        if os.path.exists(p):
+            return p
     pth_files = glob.glob(os.path.join(checkpoint_dir, "model_epoch_*.pth"))
     if not pth_files:
-        return os.path.join(checkpoint_dir, "model_epoch_126.pth")
+        return os.path.join(checkpoint_dir, f"best_{variant}.pth")
     def get_epoch_num(f):
         try:
             return int(os.path.basename(f).replace("model_epoch_", "").replace(".pth", ""))
@@ -45,28 +55,40 @@ def get_latest_checkpoint_path():
 
 def get_ai_model(model_name):
     global AI_MODELS
-    if model_name in AI_MODELS:
-        return AI_MODELS[model_name]
-    
+    norm = str(model_name).strip().lower().replace('_', '-').replace(' ', '-')
+    variant = 'pro' if norm == 'klareo-1-pro' else 'flash'
+    if variant in AI_MODELS:
+        return AI_MODELS[variant]
+
     if TRAIN_PIPELINE_DIR not in sys.path:
         sys.path.append(TRAIN_PIPELINE_DIR)
-        
+
     try:
-        from model import MobileNetV3UNet
+        from model import MagicEraserNet
     except ImportError:
         return None
-        
+
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    model = MobileNetV3UNet()
-    model_path = get_latest_checkpoint_path()
-                
-    if os.path.exists(model_path):
-        model.load_state_dict(torch.load(model_path, map_location=device))
+    model_path = get_latest_checkpoint_path(variant=variant)
+    if not os.path.exists(model_path):
+        return None
+
+    ckpt = torch.load(model_path, map_location=device, weights_only=False)
+    ckpt_variant = ckpt.get("variant", variant) if isinstance(ckpt, dict) else variant
+    state = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
+
+    # Detect legacy 1-channel checkpoint vs MagicEraserNet 2.0 checkpoint
+    is_v2 = any(k.startswith("stem.") or k.startswith("paper_head.") for k in state.keys())
+    if not is_v2:
+        return None
+
+    model = MagicEraserNet(variant=ckpt_variant)
+    model.load_state_dict(state)
     model.to(device)
     model.eval()
-    
-    AI_MODELS[model_name] = (model, device, model_path)
-    return AI_MODELS[model_name]
+
+    AI_MODELS[variant] = (model, device, model_path)
+    return AI_MODELS[variant]
 
 # 建立 Flask 應用程式，並將 public 設定為靜態檔案目錄 (絕對路徑確保目錄切換後依然正常)
 app = Flask(__name__, static_folder=os.path.join(BASE_DIR, 'public'))
@@ -122,6 +144,8 @@ def process():
         color_type = req_msg.color_type or 'both'
         fill_method = req_msg.fill_method or 'white'
         enhance = req_msg.enhance
+        deskew = getattr(req_msg, 'deskew', True)
+        whiten = getattr(req_msg, 'whiten', True)
         model_name = getattr(req_msg, 'model_name', 'klareo-1-flash')
     else:
         if 'image' not in request.files:
@@ -132,6 +156,8 @@ def process():
         fill_method = request.form.get('fill_method', 'white')
         enhance_str = request.form.get('enhance', 'false').lower()
         enhance = (enhance_str == 'true')
+        deskew = request.form.get('deskew', 'true').lower() == 'true'
+        whiten = request.form.get('whiten', 'true').lower() == 'true'
         model_name = request.form.get('model_name', 'klareo-1-flash')
         in_memory_file = file.read()
 
@@ -163,77 +189,21 @@ def process():
     if not ext or ext.lower() not in ['.jpg', '.jpeg', '.png', '.webp', '.bmp']:
         filename = f"{filename}.png"
 
-    # 判斷是否選用 klareo-1 pro 模型
-    norm_model = str(model_name).strip().lower().replace('_', '-').replace(' ', '-')
-    if norm_model == 'klareo-1-pro':
-        # 後端只需運算：自動儲存圖片至 train_pipeline 並調用 infer_python.py
-        target_input_path = os.path.join(TRAIN_PIPELINE_DIR, filename)
-        with open(target_input_path, 'wb') as f:
-            f.write(in_memory_file)
-        print(f"[Klareo-1 Pro] 收到前端傳來的圖片並存為: {target_input_path}")
-
-
-        latest_ckpt = get_latest_checkpoint_path()
-        rel_model_path = os.path.relpath(latest_ckpt, TRAIN_PIPELINE_DIR).replace("\\", "/")
-        cmd = [sys.executable, "infer_python.py", "-i", filename, "-m", rel_model_path]
-        print(f"[Klareo-1 Pro] 自動執行推論指令: {' '.join(cmd)}")
-
-        proc = subprocess.run(
-            cmd,
-            cwd=TRAIN_PIPELINE_DIR,
-            capture_output=True,
-            text=True
-        )
-        if proc.stdout:
-            print(f"[推論 stdout]:\n{proc.stdout}")
-        if proc.stderr:
-            print(f"[推論 stderr]:\n{proc.stderr}")
-
-        if proc.returncode != 0:
-            return jsonify({'error': f'推論失敗: {proc.stderr or proc.stdout}'}), 500
-
-        name_part, ext_part = os.path.splitext(filename)
-        cleaned_filename = f"{name_part}_ai_cleaned{ext_part}"
-        cleaned_path = os.path.join(TRAIN_PIPELINE_DIR, cleaned_filename)
-
-        if not os.path.exists(cleaned_path):
-            return jsonify({'error': f'找不到推論結果檔案: {cleaned_filename}'}), 500
-
-        with open(cleaned_path, 'rb') as f:
-            im_bytes = f.read()
-
-        used_model_name = os.path.basename(latest_ckpt)
-
-        if is_protobuf:
-            import magic_eraser_pb2
-            res_msg = magic_eraser_pb2.ProcessResponse(
-                success=True,
-                image_data=im_bytes,
-                used_model_name=used_model_name
-            )
-            return Response(res_msg.SerializeToString(), mimetype='application/x-protobuf')
-        else:
-            byte_io = io.BytesIO(im_bytes)
-            byte_io.seek(0)
-            response = send_file(byte_io, mimetype='image/jpeg')
-            response.headers['X-Used-Model-Name'] = used_model_name
-            return response
-    
     # 簡單的參數驗證
     if color_type not in ['red', 'blue', 'both']:
         return jsonify({'error': 'Invalid color_type'}), 400
     if fill_method not in ['white', 'inpaint']:
         return jsonify({'error': 'Invalid fill_method'}), 400
 
-    # 讀取圖片到記憶體並轉為 numpy array 給 cv2 使用
-    nparr = np.frombuffer(in_memory_file, np.uint8)
-    img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-    
+    norm_model = str(model_name).strip().lower().replace('_', '-').replace(' ', '-')
+    if norm_model == 'klareo-1-pro':
+        fill_method = 'inpaint'
+
+    img = decode_image_bytes_exif(in_memory_file)
     if img is None:
         return jsonify({'error': 'Invalid image file'}), 400
 
-    # 防禦解壓縮炸彈 / OOM 攻擊 (限制最大邊長為 2048)
-    max_dim = 2048
+    max_dim = 2240 if fill_method == 'inpaint' else 2048
     h, w = img.shape[:2]
     if h > max_dim or w > max_dim:
         scale = max_dim / max(h, w)
@@ -241,59 +211,56 @@ def process():
 
     try:
         if fill_method == 'white':
-            # 1. 套用背景白化 (與 main.py 邏輯一致)
-            img = whiten_background(img)
-            
-            # 2. 執行影像處理去除筆跡 (與 main.py 一致，只跑 1 次以提升效能)
+            if deskew:
+                img = perspective_correction(img)
+            if whiten:
+                img = whiten_background(img)
             img = process_image(img, color_type=color_type, tolerance=50, fill_method=fill_method)
-                
-            # 3. 根據選項決定是否增強對比
             if enhance:
                 img = enhance_text(img)
-                
-            # 4. 編碼回 JPEG 格式
+
             is_success, im_buf_arr = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
             if not is_success:
                 return jsonify({'error': 'Failed to encode processed image'}), 500
         else:
-            # AI 智慧修補 (inpaint)
             model_info = get_ai_model(model_name)
             if model_info is None:
-                return jsonify({'error': 'AI model is not available.'}), 500
-                
+                return jsonify({'error': 'Magic Eraser 2.0 AI checkpoint not found. Please run train_pipeline/train.py first.'}), 500
+
             model, device, used_model_path = model_info
-            
-            img_pil = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)).convert("L")
-            transform = T.ToTensor()
-            input_tensor = transform(img_pil).unsqueeze(0).to(device)
-            
-            _, _, h_t, w_t = input_tensor.size()
-            pad_h = (32 - (h_t % 32)) % 32
-            pad_w = (32 - (w_t % 32)) % 32
-            if pad_h > 0 or pad_w > 0:
-                input_tensor = F.pad(input_tensor, (0, pad_w, 0, pad_h), mode='reflect')
-                
-            with torch.no_grad():
-                if device == 'cuda':
-                    with torch.autocast(device_type="cuda", dtype=torch.float16):
-                        output_tensor = model(input_tensor)
-                else:
-                    output_tensor = model(input_tensor)
-                    
-            if pad_h > 0 or pad_w > 0:
-                output_tensor = output_tensor[:, :, :h_t, :w_t]
-                
-            output_tensor = output_tensor.squeeze(0).clamp(0, 1).cpu()
-            out_img = T.ToPILImage()(output_tensor).convert("RGB")
-            
-            img = cv2.cvtColor(np.array(out_img), cv2.COLOR_RGB2BGR)
-            is_success, im_buf_arr = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            pre_img, _ = preprocess_for_inference(
+                img,
+                deskew=deskew,
+                perspective=deskew,
+                whiten=whiten,
+                autoscale=True,
+                target_char_px=30.0,
+                min_long_side=1024,
+                max_long_side=2048,
+                whiten_strength=0.88,
+            )
+
+            def predict_batch(batch_np):
+                with torch.inference_mode():
+                    t = torch.from_numpy(batch_np).to(device)
+                    if device == 'cuda':
+                        with torch.autocast(device_type="cuda", dtype=torch.float16):
+                            out = model(t)
+                    else:
+                        out = model(t)
+                    return out.float().cpu().numpy()
+
+            out_bgr = run_tiled_rgb_inference(pre_img, predict_batch, patch_size=512, overlap=64, batch_size=4)
+            out_bgr = polish_white_background(out_bgr, white_floor=226.0, sat_thresh=26.0)
+            if enhance:
+                out_bgr = enhance_text(out_bgr)
+
+            is_success, im_buf_arr = cv2.imencode(".jpg", out_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
             if not is_success:
                 return jsonify({'error': 'Failed to encode processed image'}), 500
-            
+
             used_model_name = os.path.basename(used_model_path)
-            
-        # 5. 回傳圖片
+
         if is_protobuf:
             import magic_eraser_pb2
             if fill_method == 'white':
@@ -304,9 +271,6 @@ def process():
         else:
             byte_io = io.BytesIO(im_buf_arr.tobytes())
             byte_io.seek(0)
-            
-            # Since send_file doesn't easily support custom headers for file download in a standard way that matches json response, 
-            # we can inject a header.
             response = send_file(byte_io, mimetype='image/jpeg')
             if fill_method != 'white':
                 response.headers['X-Used-Model-Name'] = used_model_name

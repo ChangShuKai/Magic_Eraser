@@ -1,0 +1,181 @@
+{
+  "train": [
+    {
+      "filename": "IMG_20260327_0001.png",
+      "matches": 4105,
+      "inliers": 3817,
+      "ecc_median_shift_px": 0.02,
+      "dirty_target_pct": 0.0065,
+      "handwriting_pct": 3.4744,
+      "input_path": "real_data/input/IMG_20260327_0001.png",
+      "target_path": "real_data/target_aligned/IMG_20260327_0001.png",
+      "mask_path": "real_data/masks/IMG_20260327_0001.png"
+    },
+    {
+      "filename": "IMG_20260327_0002.png",
+      "matches": 3716,
+      "inliers": 3380,
+      "ecc_median_shift_px": 0.02,
+      "dirty_target_pct": 0.005,
+      "handwriting_pct": 4.4743,
+      "input_path": "real_data/input/IMG_20260327_0002.png",
+      "target_path": "real_data/target_aligned/IMG_20260327_0002.png",
+      "mask_path": "real_data/masks/IMG_20260327_0002.png"
+    },
+    {
+      "filename": "IMG_20260627_0001.png",
+      "matches": 5750,
+      "inliers": 5683,
+      "ecc_median_shift_px": 0.005,
+      "dirty_target_pct": 0.0,
+      "handwriting_pct": 0.7306,
+      "input_path": "real_data/input/IMG_20260627_0001.png",
+      "target_path": "real_data/target_aligned/IMG_20260627_0001.png",
+      "mask_path": "real_data/masks/IMG_20260627_0001.png"
+    },
+    {
+      "filename": "IMG_20260627_0002.png",
+      "matches": 5604,
+      "inliers": 5495,
+      "ecc_median_shift_px": 0.005,
+      "dirty_target_pct": 0.0,
+      "handwriting_pct": 0.5961,
+      "input_path": "real_data/input/IMG_20260627_0002.png",
+      "target_path": "real_data/target_aligned/IMG_20260627_0002.png",
+      "mask_path": "real_data/masks/IMG_20260627_0002.png"
+    },
+    {
+      "filename": "IMG_20260627_0003.png",
+      "matches": 5811,
+      "inliers": 5761,
+      "ecc_median_shift_px": 0.002,
+      "dirty_target_pct": 0.0,
+      "handwriting_pct": 0.1946,
+      "input_path": "real_data/input/IMG_20260627_0003.png",
+      "target_path": "real_data/target_aligned/IMG_20260627_0003.png",
+      "mask_path": "real_data/masks/IMG_20260627_0003.png"
+    },
+    {
+      "filename": "IMG_20260627_0004.png",
+      "matches": 5604,
+      "inliers": 5474,
+      "ecc_median_shift_px": 0.003,
+      "dirty_target_pct": 0.0,
+      "handwriting_pct": 0.5589,
+      "input_path": "real_data/input/IMG_20260627_0004.png",
+      "target_path": "real_data/target_aligned/IMG_20260627_0004.png",
+      "mask_path": "real_data/masks/IMG_20260627_0004.png"
+    },
+    {
+      "filename": "IMG_20260627_0005.png",
+      "matches": 5745,
+      "inliers": 5691,
+      "ecc_median_shift_px": 0.003,
+      "dirty_target_pct": 0.0,
+      "handwriting_pct": 0.6882,
+      "input_path": "real_data/input/IMG_20260627_0005.png",
+      "target_path": "real_data/target_aligned/IMG_20260627_0005.png",
+      "mask_path": "real_data/masks/IMG_20260627_0005.png"
+    },
+    {
+      "filename": "IMG_20260627_0006.png",
+      "matches": 5596,
+      "inliers": 5497,
+      "ecc_median_shift_px": 0.004,
+      "dirty_target_pct": 0.0,
+      "handwriting_pct": 0.4273,
+      "input_path": "real_data/input/IMG_20260627_0006.png",
+      "target_path": "real_data/target_aligned/IMG_20260627_0006.png",
+      "mask_path": "real_data/masks/IMG_20260627_0006.png"
+    },
+    {
+      "filename": "IMG_20260821_0001.png",
+      "matches": 5017,
+      "inliers": 4920,
+      "ecc_median_shift_px": 0.004,
+      "dirty_target_pct": 0.0,
+      "handwriting_pct": 3.6949,
+      "input_path": "real_data/input/IMG_20260821_0001.png",
+      "target_path": "real_data/target_aligned/IMG_20260821_0001.png",
+      "mask_path": "real_data/masks/IMG_20260821_0001.png"
+    },
+    {
+      "filename": "IMG_20260821_0002.png",
+      "matches": 5554,
+      "inliers": 5514,
+      "ecc_median_shift_px": 0.005,
+      "dirty_target_pct": 0.0,
+      "handwriting_pct": 1.2155,
+      "input_path": "real_data/input/IMG_20260821_0002.png",
+      "target_path": "real_data/target_aligned/IMG_20260821_0002.png",
+      "mask_path": "real_data/masks/IMG_20260821_0002.png"
+    },
+    {
+      "filename": "IMG_20260821_0004.png",
+      "matches": 5525,
+      "inliers": 5452,
+      "ecc_median_shift_px": 0.005,
+      "dirty_target_pct": 0.0,
+      "handwriting_pct": 0.6965,
+      "input_path": "real_data/input/IMG_20260821_0004.png",
+      "target_path": "real_data/target_aligned/IMG_20260821_0004.png",
+      "mask_path": "real_data/masks/IMG_20260821_0004.png"
+    },
+    {
+      "filename": "IMG_20260821_0005.png",
+      "matches": 4398,
+      "inliers": 4281,
+      "ecc_median_shift_px": 0.007,
+      "dirty_target_pct": 0.0,
+      "handwriting_pct": 1.7965,
+      "input_path": "real_data/input/IMG_20260821_0005.png",
+      "target_path": "real_data/target_aligned/IMG_20260821_0005.png",
+      "mask_path": "real_data/masks/IMG_20260821_0005.png"
+    },
+    {
+      "filename": "IMG_20260821_0006.png",
+      "matches": 3205,
+      "inliers": 3159,
+      "ecc_median_shift_px": 0.002,
+      "dirty_target_pct": 0.0,
+      "handwriting_pct": 0.4169,
+      "input_path": "real_data/input/IMG_20260821_0006.png",
+      "target_path": "real_data/target_aligned/IMG_20260821_0006.png",
+      "mask_path": "real_data/masks/IMG_20260821_0006.png"
+    }
+  ],
+  "val": [
+    {
+      "filename": "IMG_20260627_0007.png",
+      "matches": 4682,
+      "inliers": 4629,
+      "ecc_median_shift_px": 0.019,
+      "dirty_target_pct": 0.0,
+      "handwriting_pct": 0.2963,
+      "input_path": "real_data/input/IMG_20260627_0007.png",
+      "target_path": "real_data/target_aligned/IMG_20260627_0007.png",
+      "mask_path": "real_data/masks/IMG_20260627_0007.png"
+    },
+    {
+      "filename": "IMG_20260821_0003.png",
+      "matches": 5328,
+      "inliers": 5244,
+      "ecc_median_shift_px": 0.005,
+      "dirty_target_pct": 0.0,
+      "handwriting_pct": 1.0402,
+      "input_path": "real_data/input/IMG_20260821_0003.png",
+      "target_path": "real_data/target_aligned/IMG_20260821_0003.png",
+      "mask_path": "real_data/masks/IMG_20260821_0003.png"
+    }
+  ],
+  "skipped": [
+    {
+      "filename": "IMG_20260325_0001.png",
+      "reason": "no_matching_target"
+    },
+    {
+      "filename": "IMG_20260325_0002.png",
+      "reason": "no_matching_target"
+    }
+  ]
+}
